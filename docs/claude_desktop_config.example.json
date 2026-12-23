@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "neobank-analytics": {
+      "command": "nbagent",
+      "args": ["mcp"],
+      "env": {
+        "NBAGENT_DB_PATH": "/absolute/path/to/neobank-self-serve-analytics/data/neobank.db"
+      }
+    }
+  }
+}
