@@ -1,0 +1,166 @@
+# Governed metric definitions. The agent is instructed to reuse these definitions
+# verbatim whenever a question refers to one of them, so every answer to
+# "what is our primary bank rate?" uses the same logic.
+metrics:
+  - name: mau
+    label: Monthly active users
+    description: Distinct users with at least one app session in the calendar month.
+    synonyms: [active users, monthly actives, engaged users]
+    sql: |
+      SELECT activity_month, COUNT(DISTINCT user_id) AS mau
+      FROM monthly_activity
+      GROUP BY activity_month
+      ORDER BY activity_month;
+
+  - name: primary_bank_users
+    label: Primary bank users
+    description: >
+      Users who, in a calendar month, received at least one direct deposit of 500 EUR or more
+      (salary proxy) AND made at least two recurring payments. This is the behavioural
+      definition of "uses us as their main bank account".
+    synonyms: [primary account, main bank, primary banking, salary users]
+    sql: |
+      WITH monthly AS (
+        SELECT user_id,
+               strftime('%Y-%m-01', txn_date) AS month,
+               SUM(CASE WHEN txn_type = 'direct_deposit' AND amount_eur >= 500 THEN 1 ELSE 0 END)
+                 AS salary_deposits,
+               SUM(CASE WHEN txn_type = 'recurring_payment' THEN 1 ELSE 0 END) AS recurring_payments
+        FROM transactions
+        GROUP BY user_id, month
+      )
+      SELECT month, COUNT(*) AS primary_bank_users
+      FROM monthly
+      WHERE salary_deposits >= 1 AND recurring_payments >= 2
+      GROUP BY month
+      ORDER BY month;
+
+  - name: primary_bank_rate
+    label: Primary bank rate
+    description: Primary bank users in a month divided by MAU in the same month.
+    synonyms: [primary account conversion, share of primary bank users]
+    sql: |
+      WITH monthly AS (
+        SELECT user_id, strftime('%Y-%m-01', txn_date) AS month,
+               SUM(CASE WHEN txn_type = 'direct_deposit' AND amount_eur >= 500 THEN 1 ELSE 0 END)
+                 AS salary_deposits,
+               SUM(CASE WHEN txn_type = 'recurring_payment' THEN 1 ELSE 0 END) AS recurring_payments
+        FROM transactions GROUP BY user_id, month
+      ),
+      pb AS (SELECT month, COUNT(*) AS primary_bank_users FROM monthly
+             WHERE salary_deposits >= 1 AND recurring_payments >= 2 GROUP BY month),
+      mau AS (SELECT activity_month AS month, COUNT(DISTINCT user_id) AS mau
+              FROM monthly_activity GROUP BY activity_month)
+      SELECT mau.month, mau.mau, COALESCE(pb.primary_bank_users, 0) AS primary_bank_users,
+             ROUND(1.0 * COALESCE(pb.primary_bank_users, 0) / mau.mau, 4) AS primary_bank_rate
+      FROM mau LEFT JOIN pb ON pb.month = mau.month
+      ORDER BY mau.month;
+
+  - name: paid_subscribers
+    label: Paid subscribers (point in time)
+    description: >
+      Distinct users with an active paid plan on a given date D:
+      start_date <= D AND (end_date IS NULL OR end_date > D). Month-end values use the last day
+      of the month as D.
+    synonyms: [premium members, paying users, subscribers, paid members]
+    sql: |
+      SELECT COUNT(DISTINCT user_id) AS paid_subscribers
+      FROM subscriptions
+      WHERE start_date <= '2026-06-30' AND (end_date IS NULL OR end_date > '2026-06-30');
+
+  - name: mrr
+    label: Monthly recurring revenue (EUR)
+    description: >
+      Sum of monthly_price_eur over subscription periods active on date D (same active rule as
+      paid_subscribers). List-price MRR, before discounts.
+    synonyms: [subscription revenue, recurring revenue, monthly revenue from plans]
+    sql: |
+      SELECT ROUND(SUM(monthly_price_eur), 2) AS mrr_eur
+      FROM subscriptions
+      WHERE start_date <= '2026-06-30' AND (end_date IS NULL OR end_date > '2026-06-30');
+
+  - name: arppu
+    label: Average revenue per paying user (EUR)
+    description: MRR on date D divided by paid subscribers on date D.
+    synonyms: [revenue per subscriber, ARPPU]
+    sql: |
+      SELECT ROUND(SUM(monthly_price_eur) / COUNT(DISTINCT user_id), 2) AS arppu_eur
+      FROM subscriptions
+      WHERE start_date <= '2026-06-30' AND (end_date IS NULL OR end_date > '2026-06-30');
+
+  - name: subscription_churn_rate
+    label: Monthly paid-plan churn rate
+    description: >
+      Of users with an active paid plan on the first day of month M, the share with no active
+      paid plan on the last day of month M. Upgrades and downgrades are NOT churn because the
+      user still has a paid plan.
+    synonyms: [churn, cancellation rate, subscriber churn, premium churn]
+    sql: |
+      WITH paid_start AS (
+        SELECT DISTINCT user_id FROM subscriptions
+        WHERE start_date <= '2026-05-01' AND (end_date IS NULL OR end_date > '2026-05-01')
+      ),
+      paid_end AS (
+        SELECT DISTINCT user_id FROM subscriptions
+        WHERE start_date <= '2026-05-31' AND (end_date IS NULL OR end_date > '2026-05-31')
+      )
+      SELECT COUNT(*) AS subscribers_at_start,
+             SUM(CASE WHEN e.user_id IS NULL THEN 1 ELSE 0 END) AS churned,
+             ROUND(1.0 * SUM(CASE WHEN e.user_id IS NULL THEN 1 ELSE 0 END) / COUNT(*), 4)
+               AS churn_rate
+      FROM paid_start p LEFT JOIN paid_end e ON e.user_id = p.user_id;
+
+  - name: new_paid_conversions
+    label: New paid conversions
+    description: Users whose FIRST ever paid subscription started in the month (free -> paid).
+    synonyms: [new subscribers, free to paid conversion, upgrades from standard]
+    sql: |
+      WITH first_sub AS (SELECT user_id, MIN(start_date) AS first_start FROM subscriptions
+                         GROUP BY user_id)
+      SELECT strftime('%Y-%m-01', first_start) AS month, COUNT(*) AS new_paid_users
+      FROM first_sub GROUP BY month ORDER BY month;
+
+  - name: tier_upgrades
+    label: Tier upgrades
+    description: >
+      Paid-to-higher-paid moves (plus -> premium, premium -> metal), counted on the date the old
+      period ended with end_reason = 'upgrade'.
+    synonyms: [plan upgrades, upsell, tier moves]
+    sql: |
+      SELECT strftime('%Y-%m-01', end_date) AS month, COUNT(*) AS tier_upgrades
+      FROM subscriptions WHERE end_reason = 'upgrade'
+      GROUP BY month ORDER BY month;
+
+  - name: cohort_retention
+    label: Signup cohort retention (month N)
+    description: >
+      Share of a monthly signup cohort with a monthly_activity row N calendar months after the
+      signup month (month 0 = signup month).
+    synonyms: [retention, cohort retention, month 3 retention, user retention]
+    sql: |
+      WITH cohort AS (SELECT user_id, strftime('%Y-%m-01', signup_date) AS cohort_month FROM users),
+      act AS (
+        SELECT c.cohort_month, a.user_id,
+               (CAST(strftime('%Y', a.activity_month) AS INTEGER) * 12
+                + CAST(strftime('%m', a.activity_month) AS INTEGER))
+             - (CAST(strftime('%Y', c.cohort_month) AS INTEGER) * 12
+                + CAST(strftime('%m', c.cohort_month) AS INTEGER)) AS month_n
+        FROM monthly_activity a JOIN cohort c ON c.user_id = a.user_id
+      )
+      SELECT c.cohort_month, COUNT(DISTINCT c.user_id) AS cohort_size,
+             ROUND(1.0 * COUNT(DISTINCT CASE WHEN act.month_n = 3 THEN act.user_id END)
+                   / COUNT(DISTINCT c.user_id), 4) AS m3_retention
+      FROM cohort c LEFT JOIN act ON act.user_id = c.user_id
+      GROUP BY c.cohort_month ORDER BY c.cohort_month;
+
+glossary:
+  - term: Standard / free user
+    definition: A user with no active row in subscriptions on the date in question.
+  - term: Active user
+    definition: A user with a monthly_activity row for the month. Opening the app once counts.
+  - term: Latest month
+    definition: Unless the user says otherwise, "this month" / "latest" means 2026-06 (the last complete month).
+  - term: Salary / direct deposit
+    definition: txn_type = 'direct_deposit'. Deposits below 500 EUR are benefits or side income, not salary.
+  - term: Card spend
+    definition: SUM(amount_eur) over txn_type = 'card_payment'.

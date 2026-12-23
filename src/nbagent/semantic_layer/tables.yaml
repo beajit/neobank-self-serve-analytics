@@ -1,0 +1,49 @@
+# Table and column documentation. This is what the agent "knows" about the schema,
+# so descriptions are written for an analyst, not for a DBA.
+data_window: "2025-01-01 to 2026-06-30. Latest complete month is 2026-06."
+tables:
+  users:
+    description: One row per customer who opened an account. Signups run from 2025-01-01 to 2026-05-31.
+    grain: user
+    columns:
+      user_id: Primary key.
+      signup_date: Account opening date, TEXT 'YYYY-MM-DD'.
+      country: ISO-2 country code (DE, FR, ES, IT, AT, NL, PT).
+      acquisition_channel: organic | paid_social | referral | app_store_search | partnership.
+      device_os: ios | android.
+      age_band: 18-24 | 25-34 | 35-44 | 45-54 | 55+.
+  monthly_activity:
+    description: >
+      One row per user per month in which the user opened the app at least once.
+      A user with no row for a month was inactive that month.
+    grain: user x month
+    columns:
+      user_id: FK to users.
+      activity_month: First day of the month, TEXT 'YYYY-MM-01'.
+      sessions: Number of app sessions in the month.
+      active_days: Distinct days with at least one session.
+  transactions:
+    description: Every money movement on the account. amount_eur is always positive; use direction for sign.
+    grain: transaction
+    columns:
+      transaction_id: Primary key.
+      user_id: FK to users.
+      txn_date: Booking date, TEXT 'YYYY-MM-DD'. Use strftime('%Y-%m-01', txn_date) to get the month.
+      txn_type: direct_deposit | recurring_payment | card_payment | transfer_in | transfer_out | atm_withdrawal.
+      direction: in | out.
+      amount_eur: Positive amount in EUR.
+      merchant_category: Only populated for card_payment.
+  subscriptions:
+    description: >
+      One row per paid-plan period. A user on the free Standard plan has no active row.
+      An upgrade or downgrade closes the old row (end_reason = upgrade | downgrade) and opens a
+      new row on the same date. A cancellation closes the row with end_reason = cancelled.
+    grain: subscription period
+    columns:
+      subscription_id: Primary key.
+      user_id: FK to users.
+      plan: plus (4.90 EUR) | premium (9.90 EUR) | metal (16.90 EUR).
+      monthly_price_eur: Monthly list price of the plan.
+      start_date: TEXT 'YYYY-MM-DD'.
+      end_date: TEXT 'YYYY-MM-DD', NULL while the period is still active.
+      end_reason: upgrade | downgrade | cancelled | NULL.
